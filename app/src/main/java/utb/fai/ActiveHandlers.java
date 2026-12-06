@@ -7,37 +7,56 @@ public class ActiveHandlers {
     private HashSet<SocketHandler> activeHandlersSet = new HashSet<SocketHandler>();
 
     /**
-     * sendMessageToAll - Pole zprávu vem aktivním klientùm kromì sebe sama
-     * 
-     * @param sender  - reference odesílatele
-     * @param message - øetìzec se zprávou
+     * Pošle zprávu všem aktivním klientům, kteří sdílejí s odesílatelem
+     * alespoň jednu diskuzní místnost (kromě odesílatele samotného).
      */
-    synchronized void sendMessageToAll(SocketHandler sender, String message) {
-        for (SocketHandler handler : activeHandlersSet) // pro vechny aktivní handlery
-            if (handler != sender) {
-                if (!handler.messages.offer(message)) // zkus pøidat zprávu do fronty jeho zpráv
-                    System.err.printf("Client %s message queue is full, dropping the message!\n", handler.clientID);
+    synchronized void sendMessageToRooms(SocketHandler sender, String message) {
+        for (SocketHandler handler : activeHandlersSet) {
+            if (handler != sender && handler.userName != null) {
+                if (handler.sharesRoomWith(sender)) {
+                    if (!handler.messages.offer(message)) {
+                        System.err.printf("Client %s message queue is full, dropping the message!\n", handler.clientID);
+                    }
+                }
             }
+        }
     }
 
     /**
-     * add pøidá do mnoiny aktivních handlerù nový handler.
-     * Metoda je sychronizovaná, protoe HashSet neumí multithreading.
-     * 
-     * @param handler - reference na handler, který se má pøidat.
-     * @return true if the set did not already contain the specified element.
+     * Pošle soukromou zprávu konkrétnímu uživateli podle jeho jména.
      */
+    synchronized boolean sendPrivateMessage(SocketHandler sender, String recipientName, String message) {
+        for (SocketHandler handler : activeHandlersSet) {
+            if (recipientName.equals(handler.userName)) {
+                if (!handler.messages.offer(message)) {
+                    System.err.printf("Client %s message queue is full, dropping the message!\n", handler.clientID);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Bezpečně nastaví jméno uživatele, pokud neobsahuje mezery a není už obsazené.
+     */
+    synchronized boolean setUserName(SocketHandler requester, String newName) {
+        if (newName == null || newName.isEmpty() || newName.matches(".*\\s.*")) {
+            return false;
+        }
+        for (SocketHandler handler : activeHandlersSet) {
+            if (handler != requester && newName.equals(handler.userName)) {
+                return false;
+            }
+        }
+        requester.userName = newName;
+        return true;
+    }
+
     synchronized boolean add(SocketHandler handler) {
         return activeHandlersSet.add(handler);
     }
 
-    /**
-     * remove odebere z mnoiny aktivních handlerù nový handler.
-     * Metoda je sychronizovaná, protoe HashSet neumí multithreading.
-     * 
-     * @param handler - reference na handler, který se má odstranit
-     * @return true if the set did not already contain the specified element.
-     */
     synchronized boolean remove(SocketHandler handler) {
         return activeHandlersSet.remove(handler);
     }

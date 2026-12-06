@@ -2,49 +2,47 @@ package utb.fai;
 
 import java.io.*;
 import java.net.*;
+import java.util.*;
 import java.util.concurrent.*;
 
 public class SocketHandler {
-	/** mySocket je socket, o který se bude tento SocketHandler starat */
 	Socket mySocket;
-
-	/** client ID je øetìzec ve formátu <IP_adresa>:<port> */
 	String clientID;
-
-	/**
-	 * activeHandlers je reference na mnoinu vech právì bìících SocketHandlerù.
-	 * Potøebujeme si ji udrovat, abychom mohli zprávu od tohoto klienta
-	 * poslat vem ostatním!
-	 */
 	ActiveHandlers activeHandlers;
 
-	/**
-	 * messages je fronta pøíchozích zpráv, kterou musí mít kaý klient svoji
-	 * vlastní - pokud bude je pøetíená nebo nefunkèní klientova sí,
-	 * èekají zprávy na doruèení právì ve frontì messages
-	 */
-	ArrayBlockingQueue<String> messages = new ArrayBlockingQueue<String>(20);
+	/** Jméno uživatele (null, dokud si ho nenastaví) */
+	volatile String userName = null;
 
-	/**
-	 * startSignal je synchronizaèní závora, která zaøizuje, aby oba tasky
-	 * OutputHandler.run() a InputHandler.run() zaèaly ve stejný okamik.
-	 */
+	/** Seznam diskuzních místností, ve kterých se klient nachází */
+	final Set<String> groups = Collections.synchronizedSet(new LinkedHashSet<>());
+
+	ArrayBlockingQueue<String> messages = new ArrayBlockingQueue<String>(20);
 	CountDownLatch startSignal = new CountDownLatch(2);
 
-	/** outputHandler.run() se bude starat o OutputStream mého socketu */
 	OutputHandler outputHandler = new OutputHandler();
-	/** inputHandler.run() se bude starat o InputStream mého socketu */
 	InputHandler inputHandler = new InputHandler();
-	/**
-	 * protoe v outputHandleru nedovedu detekovat uzavøení socketu, pomùe mi
-	 * inputFinished
-	 */
 	volatile boolean inputFinished = false;
 
 	public SocketHandler(Socket mySocket, ActiveHandlers activeHandlers) {
 		this.mySocket = mySocket;
 		clientID = mySocket.getInetAddress().toString() + ":" + mySocket.getPort();
 		this.activeHandlers = activeHandlers;
+		// Každý nový klient je automaticky v místnosti "public"
+		this.groups.add("public");
+	}
+
+	/**
+	 * Zjistí, zda tento klient sdílí s jiným klientem alespoň jednu místnost.
+	 */
+	boolean sharesRoomWith(SocketHandler other) {
+		synchronized (this.groups) {
+			for (String room : this.groups) {
+				if (other.groups.contains(room)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	class OutputHandler implements Runnable {
@@ -56,23 +54,24 @@ public class SocketHandler {
 				startSignal.await();
 				System.err.println("DBG>Output handler running for " + clientID);
 				writer = new OutputStreamWriter(mySocket.getOutputStream(), "UTF-8");
-				writer.write("\nYou are connected from " + clientID + "\n");
+				writer.write("You are connected from " + clientID + "\r\n");
+				writer.write("Please enter your name:\r\n");
 				writer.flush();
 				while (!inputFinished) {
-					String m = messages.take();// blokující ètení - pokud není ve frontì zpráv nic, uspi se!
-					writer.write(m + "\r\n"); // pokud nìjaké zprávy od ostatních máme,
-					writer.flush(); // poleme je naemu klientovi
+					String m = messages.take();
+					if (inputFinished) {
+						break;
+					}
+					writer.write(m + "\r\n");
+					writer.flush();
 					System.err.println("DBG>Message sent to " + clientID + ":" + m + "\n");
 				}
 			} catch (IOException e) {
-				// TODO Auto-generated catch block
 				e.printStackTrace();
 			} catch (InterruptedException e) {
-				// TODO Auto-generated catch block
 				e.printStackTrace();
 			}
 			System.err.println("DBG>Output handler for " + clientID + " has finished.");
-
 		}
 	}
 
@@ -83,19 +82,66 @@ public class SocketHandler {
 				startSignal.countDown();
 				startSignal.await();
 				System.err.println("DBG>Input handler running for " + clientID);
-				String request = "";
-				/**
-				 * v okamiku, kdy nás Thread pool spustí, pøidáme se do mnoiny
-				 * vech aktivních handlerù, aby chodily zprávy od ostatních i nám
-				 */
+
 				activeHandlers.add(SocketHandler.this);
 				BufferedReader reader = new BufferedReader(new InputStreamReader(mySocket.getInputStream(), "UTF-8"));
-				while ((request = reader.readLine()) != null) { // pøila od mého klienta nìjaká zpráva?
-					// ano - poli ji vem ostatním klientùm
-					request = "From client " + clientID + ": " + request;
-					System.out.println(request);
-					activeHandlers.sendMessageToAll(SocketHandler.this, request);
+				String request;
+
+				while ((request = reader.readLine()) != null) {
+					if (request.isEmpty()) {
+						continue;
+					}
+
+					// 1. Dokud uživatel nemá jméno, první platný vstup ho nastaví
+					if (userName == null) {
+						String candidate = request;
+						if (candidate.startsWith("#setMyName ")) {
+							candidate = candidate.substring("#setMyName ".length());
+						}
+						if (!activeHandlers.setUserName(SocketHandler.this, candidate)) {
+							messages.offer("Invalid or already taken name. Please enter a name without spaces:");
+						}
+						continue;
+					}
+
+					// 2. Zpracování příkazů
+					if (request.startsWith("#setMyName ")) {
+						String newName = request.substring("#setMyName ".length());
+						if (!activeHandlers.setUserName(SocketHandler.this, newName)) {
+							messages.offer("Invalid or already taken name. Name must not contain spaces.");
+						}
+					} else if (request.startsWith("#sendPrivate ")) {
+						String[] parts = request.split(" ", 3);
+						if (parts.length == 3) {
+							String targetName = parts[1];
+							String privateMsg = parts[2];
+							String formatted = "[" + userName + "] >> " + privateMsg;
+							if (!activeHandlers.sendPrivateMessage(SocketHandler.this, targetName, formatted)) {
+								messages.offer("User " + targetName + " not found.");
+							}
+						}
+					} else if (request.startsWith("#join ")) {
+						String roomName = request.substring("#join ".length()).trim();
+						if (!roomName.isEmpty() && !roomName.matches(".*\\s.*")) {
+							groups.add(roomName);
+						}
+					} else if (request.startsWith("#leave ")) {
+						String roomName = request.substring("#leave ".length()).trim();
+						groups.remove(roomName);
+					} else if (request.equals("#groups")) {
+						String roomList;
+						synchronized (groups) {
+							roomList = String.join(",", groups);
+						}
+						messages.offer(roomList);
+					} else {
+						// 3. Běžná zpráva do všech místností, ve kterých uživatel je
+						String formatted = "[" + userName + "] >> " + request;
+						System.out.println(formatted);
+						activeHandlers.sendMessageToRooms(SocketHandler.this, formatted);
+					}
 				}
+
 				inputFinished = true;
 				messages.offer("OutputHandler, wakeup and die!");
 			} catch (UnknownHostException e) {
@@ -105,13 +151,9 @@ public class SocketHandler {
 			} catch (InterruptedException e) {
 				e.printStackTrace();
 			} finally {
-				// remove yourself from the set of activeHandlers
-				synchronized (activeHandlers) {
-					activeHandlers.remove(SocketHandler.this);
-				}
+				activeHandlers.remove(SocketHandler.this);
 			}
 			System.err.println("DBG>Input handler for " + clientID + " has finished.");
 		}
-
 	}
 }
